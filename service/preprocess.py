@@ -222,8 +222,13 @@ class PreprocessingPipeline:
             logger.info("✓ Overlay segmentations already processed")
             return True
 
-        cmd = ["python", str(self.preprocessing_dir / "process_overlay_to_masks.py")]
-        return self.run_command(cmd, "Overlay to mask conversion")
+        # process_overlay_aligned.py replaces the previous mesh-local converter
+        # (process_overlay_to_masks.py). The old script silently misaligned masks
+        # with T2 by whatever offset the mesh's bounding box happened to have in
+        # patient space; the new one rasterizes directly into the T2 voxel grid.
+        # See docs/mask-conversion-audit.md (in cancer_detector) for the audit.
+        cmd = ["python", str(self.preprocessing_dir / "process_overlay_aligned.py")]
+        return self.run_command(cmd, "Overlay to mask conversion (DICOM-aligned)")
 
     def step_6_validate_2d5_setup(self) -> bool:
         """Step 6: Validate 2.5D pipeline setup."""
