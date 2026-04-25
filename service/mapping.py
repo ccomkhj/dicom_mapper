@@ -98,6 +98,10 @@ class SeriesInfo:
     slice_locations: List[float] = field(default_factory=list)
     processed_dir: Optional[Path] = None
     dicom_dir: Optional[Path] = None
+    # Row/column/slice direction cosines flattened into a 9-tuple matching
+    # SimpleITK's SetDirection convention. Default is identity (axial), which
+    # is what the pre-fix behaviour silently assumed for every series.
+    direction: Tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
 
 @dataclass
@@ -139,59 +143,86 @@ class CaseMapping:
 # Spatial Metadata Extraction
 # =============================================================================
 
+def direction_from_image_orientation(iop: List[float]) -> Tuple[float, ...]:
+    """Build the 9-tuple SITK direction matrix from DICOM ImageOrientationPatient.
+
+    DICOM stores ``ImageOrientationPatient`` as 6 numbers: the row direction
+    cosine (3 numbers) followed by the column direction cosine (3 numbers).
+    SITK's SetDirection wants a row-major flattened 3x3 matrix where columns
+    are the row / column / slice direction cosines. The slice direction is the
+    cross product of row × column.
+    """
+    iop = [float(x) for x in iop]
+    if len(iop) != 6:
+        return (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    row = np.array(iop[0:3], dtype=float)
+    col = np.array(iop[3:6], dtype=float)
+    slc = np.cross(row, col)
+    # Stack as columns: each direction is a column of the 3x3 matrix.
+    matrix = np.column_stack([row, col, slc])
+    return tuple(float(x) for x in matrix.flatten())
+
+
 def extract_slice_locations_from_dicom(dicom_dir: Path) -> Tuple[List[float], Dict]:
     """
     Extract per-slice z-positions and rescaling metadata from DICOM files.
-    
-    Args:
-        dicom_dir: Directory containing DICOM series
-    
-    Returns:
-        Tuple of (sorted z-positions list, metadata dict)
+
+    The PNG series produced by dicom_converter writes slices in z-order, so PNG
+    file 0 is the lowest-z slice. The SITK volume built from those PNGs has its
+    voxel (0, 0, 0) at the position of the lowest-z slice — therefore the
+    metadata we attach to that volume (origin, image-orientation, spacing) MUST
+    come from the lowest-z slice. Pre-2026 versions of this function captured
+    metadata from whichever DICOM file `rglob` returned first, which is
+    filesystem-order and non-deterministic across runs. That broke ADC/CALC
+    resampling onto the T2 grid because the SITK origin was off by an arbitrary
+    slice in z. See ``cancer_detector/docs/adc-calc-alignment-bug.md``.
     """
-    slice_locations = []
-    meta = {}
-    
+    slice_locations: List[float] = []
+    meta: Dict[str, Any] = {}
+
     dcm_files = list(dicom_dir.rglob("*.dcm"))
     if not dcm_files:
         return [], {}
-    
+
+    # First pass: collect (z, dataset) pairs so we can pick metadata from the
+    # lowest-z slice rather than whichever file rglob saw first.
+    z_dataset_pairs: List[Tuple[float, pydicom.dataset.FileDataset]] = []
     for dcm_file in dcm_files:
         try:
             ds = pydicom.dcmread(str(dcm_file), stop_before_pixels=True)
-            
-            # Get z-position (prefer ImagePositionPatient, fallback to SliceLocation)
-            if hasattr(ds, 'ImagePositionPatient'):
-                z = float(ds.ImagePositionPatient[2])
-            elif hasattr(ds, 'SliceLocation'):
-                z = float(ds.SliceLocation)
-            else:
-                continue
-            
-            slice_locations.append(z)
-            
-            # Extract metadata from first file
-            if not meta:
-                meta = {
-                    "StudyInstanceUID": getattr(ds, "StudyInstanceUID", ""),
-                    "SeriesInstanceUID": getattr(ds, "SeriesInstanceUID", ""),
-                    "PatientID": getattr(ds, "PatientID", ""),
-                    "PixelSpacing": list(ds.PixelSpacing) if hasattr(ds, "PixelSpacing") else [1.0, 1.0],
-                    "SliceThickness": float(getattr(ds, "SliceThickness", 1.0)),
-                    "Rows": int(getattr(ds, "Rows", 256)),
-                    "Columns": int(getattr(ds, "Columns", 256)),
-                    "RescaleSlope": float(getattr(ds, "RescaleSlope", 1.0)),
-                    "RescaleIntercept": float(getattr(ds, "RescaleIntercept", 0.0)),
-                }
-                if hasattr(ds, 'ImagePositionPatient'):
-                    meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
-                
-        except Exception as e:
+        except Exception:
             continue
-    
-    # Sort and deduplicate
-    slice_locations = sorted(set(slice_locations))
-    
+        if hasattr(ds, "ImagePositionPatient"):
+            z = float(ds.ImagePositionPatient[2])
+        elif hasattr(ds, "SliceLocation"):
+            z = float(ds.SliceLocation)
+        else:
+            continue
+        z_dataset_pairs.append((z, ds))
+
+    if not z_dataset_pairs:
+        return [], {}
+
+    z_dataset_pairs.sort(key=lambda p: p[0])
+    slice_locations = sorted({z for z, _ in z_dataset_pairs})
+    ds = z_dataset_pairs[0][1]  # lowest-z slice
+
+    meta = {
+        "StudyInstanceUID": getattr(ds, "StudyInstanceUID", ""),
+        "SeriesInstanceUID": getattr(ds, "SeriesInstanceUID", ""),
+        "PatientID": getattr(ds, "PatientID", ""),
+        "PixelSpacing": list(ds.PixelSpacing) if hasattr(ds, "PixelSpacing") else [1.0, 1.0],
+        "SliceThickness": float(getattr(ds, "SliceThickness", 1.0)),
+        "Rows": int(getattr(ds, "Rows", 256)),
+        "Columns": int(getattr(ds, "Columns", 256)),
+        "RescaleSlope": float(getattr(ds, "RescaleSlope", 1.0)),
+        "RescaleIntercept": float(getattr(ds, "RescaleIntercept", 0.0)),
+    }
+    if hasattr(ds, "ImagePositionPatient"):
+        meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
+    if hasattr(ds, "ImageOrientationPatient"):
+        meta["ImageOrientationPatient"] = [float(x) for x in ds.ImageOrientationPatient]
+
     return slice_locations, meta
 
 
@@ -421,6 +452,8 @@ class MultiModalMapper:
                         mapping.t2.spacing = (float(ps[0]), float(ps[1]), float(st))
                     if "Origin" in meta:
                         mapping.t2.origin = tuple(meta["Origin"])
+                    if "ImageOrientationPatient" in meta:
+                        mapping.t2.direction = direction_from_image_orientation(meta["ImageOrientationPatient"])
                     mapping.t2.rescale_slope = meta.get("RescaleSlope", 1.0)
                     mapping.t2.rescale_intercept = meta.get("RescaleIntercept", 0.0)
         
@@ -448,6 +481,8 @@ class MultiModalMapper:
                             mapping.adc.spacing = (float(ps[0]), float(ps[1]), float(st))
                         if "Origin" in meta:
                             mapping.adc.origin = tuple(meta["Origin"])
+                        if "ImageOrientationPatient" in meta:
+                            mapping.adc.direction = direction_from_image_orientation(meta["ImageOrientationPatient"])
                         mapping.adc.rescale_slope = meta.get("RescaleSlope", 1.0)
                         mapping.adc.rescale_intercept = meta.get("RescaleIntercept", 0.0)
                     break
@@ -474,6 +509,8 @@ class MultiModalMapper:
                             mapping.calc.spacing = (float(ps[0]), float(ps[1]), float(st))
                         if "Origin" in meta:
                             mapping.calc.origin = tuple(meta["Origin"])
+                        if "ImageOrientationPatient" in meta:
+                            mapping.calc.direction = direction_from_image_orientation(meta["ImageOrientationPatient"])
                         mapping.calc.rescale_slope = meta.get("RescaleSlope", 1.0)
                         mapping.calc.rescale_intercept = meta.get("RescaleIntercept", 0.0)
                     break
@@ -547,28 +584,33 @@ class VolumeResampler:
     def __init__(self, config: MappingConfig):
         self.config = config
     
-    def load_png_series_as_sitk(self, images_dir: Path, 
-                                 spacing: Tuple[float, float, float],
-                                 origin: Tuple[float, float, float] = (0, 0, 0)) -> sitk.Image:
-        """Load PNG series as SimpleITK volume."""
+    def load_png_series_as_sitk(
+        self,
+        images_dir: Path,
+        spacing: Tuple[float, float, float],
+        origin: Tuple[float, float, float] = (0, 0, 0),
+        direction: Tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    ) -> sitk.Image:
+        """Load PNG series as SimpleITK volume.
+
+        ``direction`` is the row/column/slice direction cosines flattened to a
+        9-tuple (SITK's SetDirection convention). Pass the value derived from
+        DICOM's ImageOrientationPatient + the slice-direction cross product so
+        oblique acquisitions resample correctly. The default of identity is
+        equivalent to the pre-2026 behaviour and is correct only for axial
+        acquisitions whose ImageOrientationPatient is already (1,0,0, 0,1,0).
+        """
         png_files = sorted(images_dir.glob("*.png"))
         if not png_files:
             raise ValueError(f"No PNG files found in {images_dir}")
-        
-        # Load all slices
-        slices = []
-        for png_file in png_files:
-            img = np.array(Image.open(png_file))
-            slices.append(img)
-        
-        # Stack into 3D volume (Z, Y, X)
+
+        slices = [np.array(Image.open(p)) for p in png_files]
         volume = np.stack(slices, axis=0)
-        
-        # Convert to SimpleITK
+
         sitk_img = sitk.GetImageFromArray(volume)
         sitk_img.SetSpacing(spacing)
         sitk_img.SetOrigin(origin)
-        
+        sitk_img.SetDirection(direction)
         return sitk_img
     
     def resample_to_reference(self, moving: sitk.Image, 
@@ -623,23 +665,25 @@ class VolumeResampler:
             # Load T2 as reference
             t2_images_dir = mapping.t2.processed_dir / "images"
             t2_volume = self.load_png_series_as_sitk(
-                t2_images_dir, 
+                t2_images_dir,
                 mapping.t2.spacing,
-                mapping.t2.origin
+                mapping.t2.origin,
+                mapping.t2.direction,
             )
-            
+
             # Save T2 (already in correct format)
             self.save_sitk_as_pngs(t2_volume, output_dir / "t2")
-            
+
             # Resample and save ADC
             if mapping.adc and mapping.adc.processed_dir:
                 adc_images_dir = mapping.adc.processed_dir / "images"
                 adc_volume = self.load_png_series_as_sitk(
                     adc_images_dir,
                     mapping.adc.spacing,
-                    mapping.adc.origin
+                    mapping.adc.origin,
+                    mapping.adc.direction,
                 )
-                
+
                 # Resample to T2 grid
                 adc_resampled = self.resample_to_reference(adc_volume, t2_volume)
                 self.save_sitk_as_pngs(adc_resampled, output_dir / "adc")
@@ -648,16 +692,17 @@ class VolumeResampler:
                 empty_volume = sitk.Image(t2_volume.GetSize(), sitk.sitkUInt8)
                 empty_volume.CopyInformation(t2_volume)
                 self.save_sitk_as_pngs(empty_volume, output_dir / "adc")
-            
+
             # Resample and save Calc
             if mapping.calc and mapping.calc.processed_dir:
                 calc_images_dir = mapping.calc.processed_dir / "images"
                 calc_volume = self.load_png_series_as_sitk(
                     calc_images_dir,
                     mapping.calc.spacing,
-                    mapping.calc.origin
+                    mapping.calc.origin,
+                    mapping.calc.direction,
                 )
-                
+
                 calc_resampled = self.resample_to_reference(calc_volume, t2_volume)
                 self.save_sitk_as_pngs(calc_resampled, output_dir / "calc")
             else:
