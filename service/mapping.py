@@ -914,10 +914,21 @@ def main():
         default="data/aligned",
         help="Output directory (default: data/aligned)"
     )
-    
+    parser.add_argument(
+        "--seg-dir",
+        type=str,
+        default="data/processed_seg",
+        help="Source directory for processed segmentation masks (default: data/processed_seg). "
+             "Pair with --output to keep parallel lineages, e.g. "
+             "--seg-dir data/processed_seg_v3 --output data/aligned_v3"
+    )
+
     args = parser.parse_args()
-    
-    config = MappingConfig(output_dir=Path(args.output))
+
+    config = MappingConfig(
+        output_dir=Path(args.output),
+        seg_processed_dir=Path(args.seg_dir),
+    )
     pipeline = MappingPipeline(config)
     
     if args.validate:

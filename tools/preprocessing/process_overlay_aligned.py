@@ -36,11 +36,12 @@ Usage::
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import sys
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 import pydicom
@@ -229,15 +230,33 @@ def process_overlay_directory(
     return stats
 
 
-def main() -> int:
-    """Entry point. Mirrors the layout of the old script's main()."""
-    parquet_dir = "data/splitted_images"
-    overlay_base_dir = "data/overlay/Biopsy Overlays (3D Slicer)"
-    output_base_dir = Path("data/processed_seg")
-    t2_root = Path("data/nbia")
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point. Mirrors the layout of the old script's main().
+
+    Defaults write to ``data/processed_seg_v3`` so the new (correctly-aligned)
+    artifacts can be compared against the legacy ``data/processed_seg`` /
+    ``data/aligned_v2`` lineage without overwriting it. Pass
+    ``--output-dir data/processed_seg`` to overwrite v2 in place.
+    """
+    parser = argparse.ArgumentParser(description="DICOM-aligned overlay → mask conversion")
+    parser.add_argument("--parquet-dir", default="data/splitted_images",
+                        help="Class-organised parquet directory")
+    parser.add_argument("--overlay-dir", default="data/overlay/Biopsy Overlays (3D Slicer)",
+                        help="Root directory containing overlay subdirectories")
+    parser.add_argument("--output-dir", default="data/processed_seg_v3",
+                        help="Output processed_seg directory (default: data/processed_seg_v3)")
+    parser.add_argument("--t2-root", default="data/nbia",
+                        help="Root directory containing T2 DICOM series")
+    args = parser.parse_args(argv)
+
+    parquet_dir = args.parquet_dir
+    overlay_base_dir = args.overlay_dir
+    output_base_dir = Path(args.output_dir)
+    t2_root = Path(args.t2_root)
 
     print("=" * 80)
     print("Overlay Data Processing (DICOM-aligned)")
+    print(f"  output: {output_base_dir}")
     print("=" * 80)
 
     series_info_map = load_series_uids_from_parquet(parquet_dir)
