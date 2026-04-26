@@ -143,87 +143,15 @@ class CaseMapping:
 # Spatial Metadata Extraction
 # =============================================================================
 
-def direction_from_image_orientation(iop: List[float]) -> Tuple[float, ...]:
-    """Build the 9-tuple SITK direction matrix from DICOM ImageOrientationPatient.
-
-    DICOM stores ``ImageOrientationPatient`` as 6 numbers: the row direction
-    cosine (3 numbers) followed by the column direction cosine (3 numbers).
-    SITK's SetDirection wants a row-major flattened 3x3 matrix where columns
-    are the row / column / slice direction cosines. The slice direction is the
-    cross product of row × column.
-    """
-    iop = [float(x) for x in iop]
-    if len(iop) != 6:
-        return (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-    row = np.array(iop[0:3], dtype=float)
-    col = np.array(iop[3:6], dtype=float)
-    slc = np.cross(row, col)
-    # Stack as columns: each direction is a column of the 3x3 matrix.
-    matrix = np.column_stack([row, col, slc])
-    return tuple(float(x) for x in matrix.flatten())
-
-
-def extract_slice_locations_from_dicom(dicom_dir: Path) -> Tuple[List[float], Dict]:
-    """
-    Extract per-slice z-positions and rescaling metadata from DICOM files.
-
-    The PNG series produced by dicom_converter writes slices in z-order, so PNG
-    file 0 is the lowest-z slice. The SITK volume built from those PNGs has its
-    voxel (0, 0, 0) at the position of the lowest-z slice — therefore the
-    metadata we attach to that volume (origin, image-orientation, spacing) MUST
-    come from the lowest-z slice. Pre-2026 versions of this function captured
-    metadata from whichever DICOM file `rglob` returned first, which is
-    filesystem-order and non-deterministic across runs. That broke ADC/CALC
-    resampling onto the T2 grid because the SITK origin was off by an arbitrary
-    slice in z. See ``cancer_detector/docs/adc-calc-alignment-bug.md``.
-    """
-    slice_locations: List[float] = []
-    meta: Dict[str, Any] = {}
-
-    dcm_files = list(dicom_dir.rglob("*.dcm"))
-    if not dcm_files:
-        return [], {}
-
-    # First pass: collect (z, dataset) pairs so we can pick metadata from the
-    # lowest-z slice rather than whichever file rglob saw first.
-    z_dataset_pairs: List[Tuple[float, pydicom.dataset.FileDataset]] = []
-    for dcm_file in dcm_files:
-        try:
-            ds = pydicom.dcmread(str(dcm_file), stop_before_pixels=True)
-        except Exception:
-            continue
-        if hasattr(ds, "ImagePositionPatient"):
-            z = float(ds.ImagePositionPatient[2])
-        elif hasattr(ds, "SliceLocation"):
-            z = float(ds.SliceLocation)
-        else:
-            continue
-        z_dataset_pairs.append((z, ds))
-
-    if not z_dataset_pairs:
-        return [], {}
-
-    z_dataset_pairs.sort(key=lambda p: p[0])
-    slice_locations = sorted({z for z, _ in z_dataset_pairs})
-    ds = z_dataset_pairs[0][1]  # lowest-z slice
-
-    meta = {
-        "StudyInstanceUID": getattr(ds, "StudyInstanceUID", ""),
-        "SeriesInstanceUID": getattr(ds, "SeriesInstanceUID", ""),
-        "PatientID": getattr(ds, "PatientID", ""),
-        "PixelSpacing": list(ds.PixelSpacing) if hasattr(ds, "PixelSpacing") else [1.0, 1.0],
-        "SliceThickness": float(getattr(ds, "SliceThickness", 1.0)),
-        "Rows": int(getattr(ds, "Rows", 256)),
-        "Columns": int(getattr(ds, "Columns", 256)),
-        "RescaleSlope": float(getattr(ds, "RescaleSlope", 1.0)),
-        "RescaleIntercept": float(getattr(ds, "RescaleIntercept", 0.0)),
-    }
-    if hasattr(ds, "ImagePositionPatient"):
-        meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
-    if hasattr(ds, "ImageOrientationPatient"):
-        meta["ImageOrientationPatient"] = [float(x) for x in ds.ImageOrientationPatient]
-
-    return slice_locations, meta
+# extract_slice_locations_from_dicom and direction_from_image_orientation
+# live in dicom_mapper.io.dicom — re-exported here so existing imports keep
+# working. Both helpers are shared between this module and the mesh-rasterizer
+# in process_overlay_aligned.py; keeping the canonical version in dicom_mapper
+# avoids the silent behavioural drift that bit us pre-2026.
+from dicom_mapper.io.dicom import (  # noqa: E402
+    extract_slice_locations_from_dicom,
+    direction_from_image_orientation,
+)
 
 
 def load_series_info_from_meta(meta_path: Path, class_num: int) -> Optional[SeriesInfo]:
@@ -366,7 +294,7 @@ class MultiModalMapper:
                                             ds = pydicom.dcmread(str(dcm_files[0]), stop_before_pixels=True)
                                             if getattr(ds, "SeriesInstanceUID", "") == series_uid:
                                                 return series_dir
-                                        except:
+                                        except Exception:
                                             pass
         return None
     

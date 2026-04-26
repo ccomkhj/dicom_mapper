@@ -61,17 +61,17 @@ def _transform_mesh_to_reference_voxel_space(
 ) -> trimesh.Trimesh:
     """Map mesh vertices from patient-physical space into reference-voxel space.
 
-    Uses SimpleITK's ``TransformPhysicalPointToContinuousIndex`` so origin,
-    spacing, and direction are all handled consistently with the rest of the
-    pipeline (which uses SITK for ADC/CALC resampling).
+    Equivalent to looping ``reference.TransformPhysicalPointToContinuousIndex``
+    over each vertex but vectorised: the transform is the affine
+    ``idx = D⁻¹ · ((p − origin) / spacing)`` where ``D`` is the SITK direction
+    matrix and division is component-wise. For a 1773-vertex mesh this is one
+    matrix multiplication instead of 1773 SITK round-trips.
     """
+    origin = np.array(reference.GetOrigin(), dtype=np.float64)
+    spacing = np.array(reference.GetSpacing(), dtype=np.float64)
+    direction_inv = np.linalg.inv(np.array(reference.GetDirection(), dtype=np.float64).reshape(3, 3))
+    voxel_verts = (mesh.vertices - origin) @ direction_inv.T / spacing
     transformed = mesh.copy()
-    voxel_verts = np.empty_like(mesh.vertices, dtype=np.float64)
-    for i, v in enumerate(mesh.vertices):
-        idx = reference.TransformPhysicalPointToContinuousIndex(
-            (float(v[0]), float(v[1]), float(v[2]))
-        )
-        voxel_verts[i] = idx
     transformed.vertices = voxel_verts
     return transformed
 

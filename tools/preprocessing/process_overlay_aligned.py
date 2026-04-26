@@ -53,7 +53,10 @@ from tqdm import tqdm
 _THIS = Path(__file__).resolve()
 sys.path.insert(0, str(_THIS.parents[2]))
 
-from dicom_mapper.io.dicom import extract_slice_locations_from_dicom
+from dicom_mapper.io.dicom import (
+    extract_slice_locations_from_dicom,
+    direction_from_image_orientation,
+)
 from dicom_mapper.processing.mesh_rasterization import (
     rasterize_mesh_into_reference,
     reference_image_from_geometry,
@@ -66,29 +69,31 @@ from tools.preprocessing.process_overlay_to_masks import (
 )
 
 
-def find_t2_dicom_dir(t2_root: Path, class_num: int, series_uid: str) -> Optional[Path]:
-    """Find the T2 DICOM directory matching a series UID.
+def build_series_uid_index(t2_root: Path, class_num: int) -> Dict[str, Path]:
+    """Index ``series_uid -> series_dir`` for one class.
 
-    Mirrors the logic in ``service.mapping.CaseAligner.find_dicom_series_dir``
-    but does the rglob without requiring a known case_id (overlay matching gives
-    us series_uid + class only).
+    Walks the class subtree once and reads one DICOM per series directory to
+    extract its ``SeriesInstanceUID``. Lets the per-overlay loop in ``main``
+    do an O(1) lookup instead of an O(tree_size) ``rglob`` per case.
     """
+    index: Dict[str, Path] = {}
     class_dir = t2_root / f"class{class_num}"
     if not class_dir.exists():
-        return None
+        return index
     for series_dir in class_dir.rglob("*"):
         if not series_dir.is_dir():
             continue
-        dcm_files = list(series_dir.glob("*.dcm"))
-        if not dcm_files:
+        dcm = next(series_dir.glob("*.dcm"), None)
+        if dcm is None:
             continue
         try:
-            ds = pydicom.dcmread(str(dcm_files[0]), stop_before_pixels=True)
+            ds = pydicom.dcmread(str(dcm), stop_before_pixels=True)
         except Exception:
             continue
-        if getattr(ds, "SeriesInstanceUID", "") == series_uid:
-            return series_dir
-    return None
+        uid = str(getattr(ds, "SeriesInstanceUID", ""))
+        if uid:
+            index[uid] = series_dir
+    return index
 
 
 def build_t2_reference(dicom_dir: Path) -> Optional[sitk.Image]:
@@ -114,16 +119,9 @@ def build_t2_reference(dicom_dir: Path) -> Optional[sitk.Image]:
     # via the oblique direction matrix.
     origin = (float(meta["Origin"][0]), float(meta["Origin"][1]), float(meta["Origin"][2]))
 
-    iop = meta.get("ImageOrientationPatient", [1, 0, 0, 0, 1, 0])
-    row_dir = np.array([iop[0], iop[1], iop[2]], dtype=float)
-    col_dir = np.array([iop[3], iop[4], iop[5]], dtype=float)
-    slice_dir = np.cross(row_dir, col_dir)
-    direction = (
-        row_dir[0], col_dir[0], slice_dir[0],
-        row_dir[1], col_dir[1], slice_dir[1],
-        row_dir[2], col_dir[2], slice_dir[2],
+    direction = direction_from_image_orientation(
+        meta.get("ImageOrientationPatient", [1, 0, 0, 0, 1, 0])
     )
-
     spacing = (float(pixel_spacing[0]), float(pixel_spacing[1]), slice_thickness)
     return reference_image_from_geometry(
         origin=origin, spacing=spacing, direction=direction, size=(cols, rows, num_slices)
@@ -149,12 +147,17 @@ def save_volume_as_pngs(volume: np.ndarray, output_dir: Path) -> int:
 def process_overlay_directory(
     overlay_dir: Path,
     output_base_dir: Path,
-    t2_root: Path,
+    series_uid_index: Dict[str, Path],
     class_num: int,
     patient_number: str,
     series_uid: str,
 ) -> Dict:
-    """Process a single overlay → DICOM-aligned PNG masks for that case."""
+    """Process a single overlay → DICOM-aligned PNG masks for that case.
+
+    ``series_uid_index`` is a precomputed ``series_uid -> dicom_dir`` map for
+    the relevant T2 class subtree (see :func:`build_series_uid_index`). Avoids
+    a per-case ``rglob`` over the whole DICOM tree.
+    """
     stats = {
         "stl_files_found": 0,
         "stl_files_processed": 0,
@@ -171,7 +174,7 @@ def process_overlay_directory(
     if not data_dir.exists():
         return stats
 
-    t2_dicom_dir = find_t2_dicom_dir(t2_root, class_num, series_uid)
+    t2_dicom_dir = series_uid_index.get(series_uid)
     if t2_dicom_dir is None:
         stats["t2_not_found"] = True
         return stats
@@ -280,13 +283,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     output_base_dir.mkdir(parents=True, exist_ok=True)
 
+    # Build a series_uid -> DICOM dir index per class once instead of rglob'ing
+    # the whole tree per case. Indexes are lazy: only built for classes that
+    # actually appear in matched_dirs.
+    series_indexes: Dict[int, Dict[str, Path]] = {}
+
     for overlay_dir_str, info in tqdm(matched_dirs.items(), desc="Cases"):
-        overlay_dir = Path(overlay_dir_str)
+        class_num = int(info["class"])
+        if class_num not in series_indexes:
+            series_indexes[class_num] = build_series_uid_index(t2_root, class_num)
         stats = process_overlay_directory(
-            overlay_dir=overlay_dir,
+            overlay_dir=Path(overlay_dir_str),
             output_base_dir=output_base_dir,
-            t2_root=t2_root,
-            class_num=int(info["class"]),
+            series_uid_index=series_indexes[class_num],
+            class_num=class_num,
             patient_number=str(info["patient_number"]),
             series_uid=str(info["series_uid"]),
         )

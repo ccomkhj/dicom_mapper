@@ -61,11 +61,31 @@ def extract_slice_locations_from_dicom(dicom_dir: Path) -> Tuple[List[float], Di
     }
     if hasattr(ds, "ImagePositionPatient"):
         meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
-        meta["ImageOrientationPatient"] = [
-            float(x) for x in getattr(ds, "ImageOrientationPatient", [1, 0, 0, 0, 1, 0])
-        ]
+    if hasattr(ds, "ImageOrientationPatient"):
+        meta["ImageOrientationPatient"] = [float(x) for x in ds.ImageOrientationPatient]
 
     return slice_locations, meta
+
+
+def direction_from_image_orientation(iop: List[float]) -> Tuple[float, ...]:
+    """Build the 9-tuple SITK direction matrix from DICOM ImageOrientationPatient.
+
+    DICOM stores ``ImageOrientationPatient`` as 6 numbers: the row direction
+    cosine (3 numbers) followed by the column direction cosine (3 numbers).
+    SITK's ``SetDirection`` wants a row-major flattened 3x3 matrix where
+    columns are the row / column / slice direction cosines. The slice
+    direction is the cross product of row × column.
+    """
+    import numpy as np
+
+    iop_floats = [float(x) for x in iop]
+    if len(iop_floats) != 6:
+        return (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    row = np.array(iop_floats[0:3], dtype=float)
+    col = np.array(iop_floats[3:6], dtype=float)
+    slc = np.cross(row, col)
+    matrix = np.column_stack([row, col, slc])
+    return tuple(float(x) for x in matrix.flatten())
 
 def load_dicom_series(dicom_dir: Path) -> List[pydicom.dataset.FileDataset]:
     """
