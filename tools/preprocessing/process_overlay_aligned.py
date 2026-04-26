@@ -105,13 +105,14 @@ def build_t2_reference(dicom_dir: Path) -> Optional[sitk.Image]:
     pixel_spacing = meta["PixelSpacing"]
     slice_thickness = float(meta.get("SliceThickness", 1.0))
 
-    # Origin of the first slice in z-order (the lowest z-position).
-    # `meta["Origin"]` is from whichever DICOM file was read first by
-    # extract_slice_locations_from_dicom — its (x, y) is the in-plane origin
-    # which is the same across slices, but the z component is whichever slice
-    # was read first. Override z with the lowest slice z so the reference
-    # geometry matches the lowest-z slice (PNG file 0000.png).
-    origin = (float(meta["Origin"][0]), float(meta["Origin"][1]), float(min(slice_locs)))
+    # Origin of voxel (0, 0, 0) = the lowest-z slice's ImagePositionPatient.
+    # extract_slice_locations_from_dicom already sorts files by z and returns the
+    # lowest-z slice's metadata, so meta["Origin"] is the full 3D origin we want.
+    # For oblique acquisitions (col_dir.z != 0), per-slice IPP varies in y as well
+    # as z, so we must use the FULL origin tuple — overriding only z would
+    # silently introduce a y-offset that propagates into a multi-voxel z-shift
+    # via the oblique direction matrix.
+    origin = (float(meta["Origin"][0]), float(meta["Origin"][1]), float(meta["Origin"][2]))
 
     iop = meta.get("ImageOrientationPatient", [1, 0, 0, 0, 1, 0])
     row_dir = np.array([iop[0], iop[1], iop[2]], dtype=float)

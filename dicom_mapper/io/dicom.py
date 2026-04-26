@@ -9,56 +9,61 @@ def extract_slice_locations_from_dicom(dicom_dir: Path) -> Tuple[List[float], Di
     """
     Extract per-slice z-positions and rescaling metadata from DICOM files.
 
-    Args:
-        dicom_dir: Directory containing DICOM series.
-
-    Returns:
-        Tuple of (sorted z-positions list, metadata dict).
+    The PNG series produced by ``dicom_converter`` writes slices in z-order, so
+    PNG file 0 is the lowest-z slice. The SITK volume built from those PNGs has
+    its voxel (0, 0, 0) at the position of the lowest-z slice — therefore the
+    metadata we attach to that volume (origin, image-orientation, spacing) MUST
+    come from the lowest-z slice. Pre-2026 versions captured metadata from
+    whichever DICOM file ``rglob`` returned first, which is filesystem-order
+    and non-deterministic across runs. For axial-aligned series the bug was
+    invisible (origin x/y constant across slices), but for oblique acquisitions
+    the per-slice ImagePositionPatient varies in y/z and the wrong origin
+    silently propagated into a multi-voxel mask shift. See
+    ``cancer_detector/docs/adc-calc-alignment-bug.md``.
     """
-    slice_locations = []
-    meta = {}
-
+    slice_locations: List[float] = []
     dcm_files = list(dicom_dir.rglob("*.dcm"))
     if not dcm_files:
         return [], {}
 
+    z_dataset_pairs: List[Tuple[float, "pydicom.dataset.FileDataset"]] = []
     for dcm_file in dcm_files:
         try:
             ds = pydicom.dcmread(str(dcm_file), stop_before_pixels=True)
-
-            # Get z-position (prefer ImagePositionPatient, fallback to SliceLocation)
-            if hasattr(ds, 'ImagePositionPatient'):
-                z = float(ds.ImagePositionPatient[2])
-            elif hasattr(ds, 'SliceLocation'):
-                z = float(ds.SliceLocation)
-            else:
-                continue
-
-            slice_locations.append(z)
-
-            # Extract metadata from first file
-            if not meta:
-                meta = {
-                    "StudyInstanceUID": getattr(ds, "StudyInstanceUID", ""),
-                    "SeriesInstanceUID": getattr(ds, "SeriesInstanceUID", ""),
-                    "PatientID": getattr(ds, "PatientID", ""),
-                    "PixelSpacing": list(ds.PixelSpacing) if hasattr(ds, "PixelSpacing") else [1.0, 1.0],
-                    "SliceThickness": float(getattr(ds, "SliceThickness", 1.0)),
-                    "Rows": int(getattr(ds, "Rows", 256)),
-                    "Columns": int(getattr(ds, "Columns", 256)),
-                    "RescaleSlope": float(getattr(ds, "RescaleSlope", 1.0)),
-                    "RescaleIntercept": float(getattr(ds, "RescaleIntercept", 0.0)),
-                }
-                if hasattr(ds, 'ImagePositionPatient'):
-                    meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
-                    meta["ImageOrientationPatient"] = [float(x) for x in getattr(ds, "ImageOrientationPatient", [1, 0, 0, 0, 1, 0])]
-
         except Exception as e:
             logger.warning(f"Error reading DICOM file {dcm_file}: {e}")
             continue
+        if hasattr(ds, "ImagePositionPatient"):
+            z = float(ds.ImagePositionPatient[2])
+        elif hasattr(ds, "SliceLocation"):
+            z = float(ds.SliceLocation)
+        else:
+            continue
+        z_dataset_pairs.append((z, ds))
 
-    # Sort and deduplicate
-    slice_locations = sorted(set(slice_locations))
+    if not z_dataset_pairs:
+        return [], {}
+
+    z_dataset_pairs.sort(key=lambda p: p[0])
+    slice_locations = sorted({z for z, _ in z_dataset_pairs})
+    ds = z_dataset_pairs[0][1]  # lowest-z slice — its metadata defines voxel (0,0,0)
+
+    meta: Dict = {
+        "StudyInstanceUID": getattr(ds, "StudyInstanceUID", ""),
+        "SeriesInstanceUID": getattr(ds, "SeriesInstanceUID", ""),
+        "PatientID": getattr(ds, "PatientID", ""),
+        "PixelSpacing": list(ds.PixelSpacing) if hasattr(ds, "PixelSpacing") else [1.0, 1.0],
+        "SliceThickness": float(getattr(ds, "SliceThickness", 1.0)),
+        "Rows": int(getattr(ds, "Rows", 256)),
+        "Columns": int(getattr(ds, "Columns", 256)),
+        "RescaleSlope": float(getattr(ds, "RescaleSlope", 1.0)),
+        "RescaleIntercept": float(getattr(ds, "RescaleIntercept", 0.0)),
+    }
+    if hasattr(ds, "ImagePositionPatient"):
+        meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
+        meta["ImageOrientationPatient"] = [
+            float(x) for x in getattr(ds, "ImageOrientationPatient", [1, 0, 0, 0, 1, 0])
+        ]
 
     return slice_locations, meta
 
