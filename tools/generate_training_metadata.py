@@ -111,6 +111,30 @@ def get_t2_context_indices(
     return indices
 
 
+def read_voxel_spacing_mm(case_dir: Path) -> list[float] | None:
+    """Read (z, y, x) voxel spacing in mm from a retained ``t2_source/`` series.
+
+    Available only when the case was preprocessed with
+    ``process-vendor --retain-source-t2``; returns ``None`` otherwise. The
+    exported T2 is at native geometry, so this spacing matches the mask grid
+    the model and downstream report/SR operate on.
+    """
+    source_dir = case_dir / "t2_source"
+    if not source_dir.exists():
+        return None
+    try:
+        from dicom_mapper.io.dicom import extract_slice_locations_from_dicom
+        _, meta = extract_slice_locations_from_dicom(source_dir)
+    except Exception:  # pragma: no cover - defensive: missing package/unreadable
+        return None
+    pixel_spacing = meta.get("PixelSpacing")
+    slice_thickness = meta.get("SliceThickness")
+    if not pixel_spacing or slice_thickness is None or len(pixel_spacing) < 2:
+        return None
+    # DICOM PixelSpacing is [row(y), col(x)]; SliceThickness is z.
+    return [float(slice_thickness), float(pixel_spacing[0]), float(pixel_spacing[1])]
+
+
 def process_case(
     case_dir: Path,
     case_id: str,
@@ -174,7 +198,13 @@ def process_case(
         "slices_with_prostate": slices_with_prostate,
         "slices_with_target": slices_with_target,
     }
-    
+
+    # Persist voxel spacing when the source T2 series was retained, so the
+    # downstream report/DICOM-SR can render real millimetre sizes.
+    voxel_spacing_mm = read_voxel_spacing_mm(case_dir)
+    if voxel_spacing_mm is not None:
+        case_info["voxel_spacing_mm"] = voxel_spacing_mm
+
     # Build sample list
     samples = []
     for idx, filename in enumerate(slice_files):
