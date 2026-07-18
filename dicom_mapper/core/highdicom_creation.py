@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
 import highdicom as hd
@@ -125,6 +126,108 @@ def create_sc_image(
     return sc_images
 
 
+@dataclass
+class SegmentDefinition:
+    """One segment in a multi-segment DICOM-SEG.
+
+    ``label_value`` is the integer value this segment occupies in the label
+    mask passed to :func:`create_multisegment_segmentation`. The category and
+    type codes are ``(value, scheme_designator, meaning)`` tuples.
+    """
+    label_value: int
+    segment_label: str
+    category_code: Tuple[str, str, str]
+    type_code: Tuple[str, str, str]
+
+
+def create_multisegment_segmentation(
+    source_images: List[Dataset],
+    label_mask: np.ndarray,
+    segments: Sequence[SegmentDefinition],
+    series_description: str = "Segmentation",
+    series_number: int = 100,
+    instance_number: int = 1,
+    manufacturer: str = "TCIA-Handler",
+    research_disclaimer: Optional[str] = None,
+) -> Segmentation:
+    """
+    Create a multi-segment DICOM Segmentation from a label mask.
+
+    Each :class:`SegmentDefinition` maps an integer value in ``label_mask`` to
+    a DICOM segment (1..N in the order given). The single-segment
+    :func:`create_segmentation` is a thin wrapper over this builder.
+
+    Args:
+        source_images: Source DICOM datasets for the reference geometry, in the
+            same z-sorted order as ``label_mask``'s frames.
+        label_mask: 3D array (frames, rows, cols) of integer segment labels.
+        segments: Ordered segment definitions; ``segment_number`` is assigned
+            1..N in this order.
+        manufacturer: Equipment manufacturer recorded on the object.
+        research_disclaimer: When given, recorded as Image Comments so the
+            object's research-use status is unambiguous inside PACS.
+    """
+    if not source_images:
+        raise ValueError("No source images provided.")
+    if not segments:
+        raise ValueError("At least one segment definition is required.")
+
+    # Algorithm identification is required for non-MANUAL algorithm types.
+    algorithm_id = AlgorithmIdentificationSequence(
+        name=manufacturer,
+        family=hd.sr.CodedConcept(
+            value="123109",
+            scheme_designator="DCM",
+            meaning="Manual Processing",
+        ),
+        version="1.0",
+    )
+
+    # Remap each definition's label value onto its DICOM segment number (1..N),
+    # which is what highdicom's label-map pixel_array expects.
+    remapped = np.zeros(label_mask.shape, dtype=np.uint8)
+    descriptions = []
+    for segment_number, seg in enumerate(segments, start=1):
+        remapped[label_mask == seg.label_value] = segment_number
+        descriptions.append(
+            SegmentDescription(
+                segment_number=segment_number,
+                segment_label=seg.segment_label,
+                segmented_property_category=hd.sr.CodedConcept(
+                    value=seg.category_code[0],
+                    scheme_designator=seg.category_code[1],
+                    meaning=seg.category_code[2],
+                ),
+                segmented_property_type=hd.sr.CodedConcept(
+                    value=seg.type_code[0],
+                    scheme_designator=seg.type_code[1],
+                    meaning=seg.type_code[2],
+                ),
+                algorithm_type=hd.seg.SegmentAlgorithmTypeValues.SEMIAUTOMATIC,
+                algorithm_identification=algorithm_id,
+            )
+        )
+
+    seg = Segmentation(
+        source_images=source_images,
+        pixel_array=remapped,
+        segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
+        segment_descriptions=descriptions,
+        series_instance_uid=hd.UID(),
+        series_number=series_number,
+        sop_instance_uid=hd.UID(),
+        instance_number=instance_number,
+        series_description=series_description,
+        manufacturer=manufacturer,
+        manufacturer_model_name=manufacturer,
+        software_versions="1.0",
+        device_serial_number="N/A",
+    )
+    if research_disclaimer:
+        seg.ImageComments = research_disclaimer
+    return seg
+
+
 def create_segmentation(
     source_images: List[Dataset],
     mask_array: np.ndarray,
@@ -135,7 +238,10 @@ def create_segmentation(
     instance_number: int = 1,
 ) -> Segmentation:
     """
-    Create a DICOM Segmentation object from a mask.
+    Create a single-segment DICOM Segmentation object from a mask.
+
+    Backwards-compatible thin wrapper over
+    :func:`create_multisegment_segmentation`.
 
     Args:
         source_images: List of source DICOM datasets corresponding to the reference geometry.
@@ -144,59 +250,19 @@ def create_segmentation(
         category_code: Tuple for segment category (e.g., codes.CID7150.TissueSeg)
         type_code: Tuple for segment type (e.g., codes.CID7150.Tumor)
     """
-    if not source_images:
-        raise ValueError("No source images provided.")
-
-    # Convert mask to binary (0 or 1) - highdicom expects segment labels to match descriptions
-    # For BINARY segmentation, values should be 0 (background) or 1 (segment 1)
-    mask_array = (mask_array > 0).astype(np.uint8)
-
-    # Define segment description
-    # highdicom expects pydicom Code objects or CodedConcept
-    # We construct simplified descriptions here
-
-    # Algorithm identification is required for non-MANUAL algorithm types
-    algorithm_id = AlgorithmIdentificationSequence(
-        name="TCIA-Handler",
-        family=hd.sr.CodedConcept(
-            value="123109",
-            scheme_designator="DCM",
-            meaning="Manual Processing",
-        ),
-        version="1.0",
-    )
-
-    description = SegmentDescription(
-        segment_number=1,
-        segment_label=series_description,
-        segmented_property_category=hd.sr.CodedConcept(
-            value=category_code[0],
-            scheme_designator=category_code[1],
-            meaning=category_code[2],
-        ),
-        segmented_property_type=hd.sr.CodedConcept(
-            value=type_code[0], scheme_designator=type_code[1], meaning=type_code[2]
-        ),
-        algorithm_type=hd.seg.SegmentAlgorithmTypeValues.SEMIAUTOMATIC,
-        algorithm_identification=algorithm_id,
-    )
-
-    # Create Segmentation
-    seg = Segmentation(
+    binary = (mask_array > 0).astype(np.uint8)
+    return create_multisegment_segmentation(
         source_images=source_images,
-        pixel_array=mask_array,
-        segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
-        segment_descriptions=[description],
-        series_instance_uid=hd.UID(),
-        series_number=series_number,
-        sop_instance_uid=hd.UID(),
-        instance_number=instance_number,
+        label_mask=binary,
+        segments=[
+            SegmentDefinition(
+                label_value=1,
+                segment_label=series_description,
+                category_code=category_code,
+                type_code=type_code,
+            )
+        ],
         series_description=series_description,
-        # Required device/software info
-        manufacturer="TCIA-Handler",
-        manufacturer_model_name="TCIA-Handler",
-        software_versions="1.0",
-        device_serial_number="N/A",
+        series_number=series_number,
+        instance_number=instance_number,
     )
-
-    return seg

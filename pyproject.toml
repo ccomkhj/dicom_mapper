@@ -16,6 +16,11 @@ dependencies = [
     "tqdm>=4.67.1",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=7.0",
+]
+
 [project.scripts]
 
 dicom-mapper = "dicom_mapper:main"

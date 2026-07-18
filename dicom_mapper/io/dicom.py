@@ -1,4 +1,5 @@
 import pydicom
+import shutil
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional
 import logging
@@ -93,3 +94,39 @@ def load_dicom_series(dicom_dir: Path) -> List[pydicom.dataset.FileDataset]:
         
     datasets.sort(key=get_z)
     return datasets
+
+
+def retain_source_series(src_dir: Path, dest_dir: Path) -> List[pydicom.dataset.FileDataset]:
+    """Copy a source DICOM series so it survives beyond the extraction tempdir.
+
+    The vendor pipeline extracts into a ``TemporaryDirectory`` that is deleted
+    when preprocessing finishes, taking the ordered source datasets with it.
+    Downstream SEG/SR construction needs those datasets to reference the study,
+    so this copies them into ``dest_dir`` (files gain a ``.dcm`` suffix if they
+    lack one, so :func:`load_dicom_series` can reload them) and returns them in
+    the same z-sorted order :func:`load_dicom_series` produces.
+
+    Args:
+        src_dir: Directory holding the source series' DICOM files.
+        dest_dir: Destination directory (created if missing).
+
+    Returns:
+        The retained datasets, z-sorted (identical order to reloading
+        ``dest_dir`` with :func:`load_dicom_series`).
+
+    Note:
+        This is the full-DICOM retention path. A lighter alternative, where
+        keeping full DICOMs is undesirable, is a reference-series manifest:
+        the ordered SOPInstanceUIDs plus per-slice ImagePositionPatient /
+        ImageOrientationPatient / PixelSpacing and the Study/Series UIDs.
+        highdicom's SEG builder consumes full datasets, so the manifest path
+        suits SR/reference use unless minimal image datasets are reconstructed.
+    """
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for src_file in sorted(p for p in Path(src_dir).rglob("*") if p.is_file()):
+        name = src_file.name
+        if not name.lower().endswith(".dcm"):
+            name = f"{name}.dcm"
+        shutil.copy2(src_file, dest_dir / name)
+    return load_dicom_series(dest_dir)

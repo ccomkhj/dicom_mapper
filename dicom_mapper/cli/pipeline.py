@@ -12,7 +12,11 @@ from tqdm import tqdm
 
 from dicom_mapper.core.geometry import SeriesInfo, compute_slice_mapping
 from dicom_mapper.core.highdicom_creation import create_sc_image, create_segmentation
-from dicom_mapper.io.dicom import extract_slice_locations_from_dicom, load_dicom_series
+from dicom_mapper.io.dicom import (
+    extract_slice_locations_from_dicom,
+    load_dicom_series,
+    retain_source_series,
+)
 from dicom_mapper.io.export import PNGExporter
 from dicom_mapper.io.vendor import (
     case_name_from_zip,
@@ -135,7 +139,14 @@ def process(input_dir, output_dir, class_num, case_id):
     default="sample",
     help="Group directory name (default: sample)",
 )
-def process_vendor(input_dir, output_dir, group_name):
+@click.option(
+    "--retain-source-t2",
+    is_flag=True,
+    default=False,
+    help="Also copy the source T2 DICOM series into <case>/t2_source/ so it "
+    "survives for later DICOM-SEG/SR export (default: off).",
+)
+def process_vendor(input_dir, output_dir, group_name, retain_source_t2):
     """Process vendor-bundled MRI ZIPs into inference-ready aligned format."""
     input_path = Path(input_dir)
     output_path = Path(output_dir)
@@ -155,7 +166,8 @@ def process_vendor(input_dir, output_dir, group_name):
     for zip_path in zip_files:
         case_name = case_name_from_zip(zip_path)
         if _process_single_vendor_zip(
-            zip_path, case_name, output_path, group_name, resampler, exporter
+            zip_path, case_name, output_path, group_name, resampler, exporter,
+            retain_source_t2=retain_source_t2,
         ):
             success_count += 1
 
@@ -184,6 +196,7 @@ def _process_single_vendor_zip(
     group_name: str,
     resampler: VolumeResampler,
     exporter: PNGExporter,
+    retain_source_t2: bool = False,
 ) -> bool:
     """Process a single vendor ZIP into the aligned output structure."""
     logger.info(f"\n{'='*60}")
@@ -222,6 +235,15 @@ def _process_single_vendor_zip(
         # Export T2
         logger.info("Exporting T2 PNGs...")
         exporter.export_volume_to_png(t2_volume, case_dir / "t2")
+
+        # Opt-in: retain the ordered source T2 DICOM series (it lives in the
+        # extraction tempdir, deleted when this block exits) so a later
+        # prediction can be exported as SEG/SR referencing the original study.
+        if retain_source_t2:
+            logger.info("Retaining source T2 DICOM series...")
+            retain_source_series(
+                Path(classified["t2"]["dicom_dir"]), case_dir / "t2_source",
+            )
 
         # Process ADC
         if classified["adc"] is not None:
