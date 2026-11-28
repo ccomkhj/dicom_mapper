@@ -278,7 +278,12 @@ def _read_dicom_seg(path: Path) -> list[Segment]:
             f"{path}: DICOM object is {kind} (Modality={header.get('Modality', '?')!r}), "
             "not a Segmentation; only DICOM SEG annotations are supported"
         )
-    seg = hd.seg.segread(path)
+    try:
+        seg = hd.seg.segread(path)
+    # highdicom raises whatever attribute/key/value error the malformed content
+    # trips first; re-raise as the contract error, naming the file.
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{path}: unreadable DICOM SEG: {exc!r}") from exc
     if seg.segmentation_type != hd.seg.SegmentationTypeValues.BINARY:
         raise ValueError(
             f"{path}: {seg.segmentation_type.value} DICOM SEG is not supported; "

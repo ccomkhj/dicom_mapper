@@ -342,6 +342,17 @@ def test_non_segmentation_dicom_is_an_error(tmp_path, source_series) -> None:
         load_case_masks(tmp_path, _reference())
 
 
+def test_malformed_dicom_seg_is_an_error_naming_the_file(tmp_path, source_series) -> None:
+    # Right SOP class, but an MR image's content: not a decodable SEG.
+    broken = source_series[0]
+    broken.SOPClassUID = hd.UID("1.2.840.10008.5.1.4.1.1.66.4")  # Segmentation Storage
+    broken.file_meta.MediaStorageSOPClassUID = broken.SOPClassUID
+    broken.save_as(tmp_path / "IM000003", enforce_file_format=True)
+
+    with pytest.raises(ValueError, match=r"IM000003.*unreadable DICOM SEG"):
+        load_case_masks(tmp_path, _reference())
+
+
 # IM000001: an extensionless file that is not DICOM either.
 @pytest.mark.parametrize("name", ["notes.txt", "contours.stl", "IM000001"])
 def test_unsupported_file_is_an_error(tmp_path, name) -> None:
