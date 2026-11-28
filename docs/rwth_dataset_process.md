@@ -33,6 +33,7 @@ uv run dicom-mapper process-vendor \
 | `--input-dir` | (required) | Directory containing vendor ZIP files |
 | `--output-dir` | (required) | Output directory for aligned data |
 | `--group-name` | `sample` | Group directory name under output-dir |
+| `--retain-source-t2` | off | Also copy the selected T2 DICOM series into `<case>/t2_source/` for later DICOM-SEG/SR export |
 | `--annotations-dir` | none | Ground truth; see [Ground-truth annotations](#ground-truth-annotations) |
 | `--segment-map` | none | Segment name overrides, e.g. `Segment_1=prostate,Urethra=ignore` (needs `--annotations-dir`) |
 
@@ -50,8 +51,11 @@ uv run dicom-mapper process-vendor \
 (`annotations/SIEMENS MAGNETOM PRISMA 3T GL8/`). Every ZIP must have one; this is
 checked before any case is processed. An empty sub-directory means "annotated,
 nothing found" and gives zero masks. Files are found recursively; dotfiles are
-ignored. Accepted formats, the segment-name rule and the contract errors are
-defined in `dicom_mapper/io/annotations.py` (`load_case_masks`). Segments are
+ignored. 3D Slicer segmentations, DICOM SEG objects (any filename, as syngo
+exports have none) and plain NIfTI/NRRD labelmaps (one structure per file) can
+be mixed in one sub-directory; their segments merge per mask. The exact format
+rules (`_READERS`), the segment-name rule and the contract errors are defined
+in `dicom_mapper/io/annotations.py` (`load_case_masks`). Segments are
 placed on the T2 grid by physical position, so an annotation drawn on another
 series or a cropped extent still lands correctly. A broken annotation stops the
 run before that case writes any output.
@@ -61,7 +65,7 @@ run before that case writes any output.
 1. Extracts each ZIP to a temp directory
 2. Parses DICOMDIR to discover all series
 3. Classifies series by DICOM tags:
-   - **T2**: `ScanningSequence` contains `SE`, `EchoTime > 80`, `RepetitionTime > 2500`. When multiple candidates exist, selects the one closest to 512x512.
+   - **T2**: an axial, non-diffusion T2-weighted spin-echo series, closest to 512x512 when several qualify (exact rule: `classify_series` in `dicom_mapper/io/vendor.py`). The model is trained on axial T2 only, so a ZIP without one is skipped with an error.
    - **ADC**: `ImageType` contains `ADC`
    - **Calc**: `ImageType` contains `TRACEW` or `CALC`
 4. Loads T2 as reference volume (SimpleITK)

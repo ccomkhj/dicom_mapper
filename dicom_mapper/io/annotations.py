@@ -16,8 +16,13 @@ import re
 from pathlib import Path
 from typing import Callable, Mapping, NamedTuple, Optional
 
+import highdicom as hd
 import numpy as np
+import pydicom
 import SimpleITK as sitk
+from pydicom.errors import InvalidDicomError
+from pydicom.misc import is_dicom
+from pydicom.uid import SegmentationStorage
 
 logger = logging.getLogger(__name__)
 
@@ -94,10 +99,11 @@ def load_case_masks(
 
     Raises:
         FileNotFoundError: ``annotation_dir`` is not a directory.
-        ValueError: a bad ``segment_map`` value; an unsupported or unreadable
-            file; a segment name that maps to no channel; a non-empty segment
-            that is empty once resampled onto the reference. Messages name the
-            file and segment.
+        ValueError: a bad ``segment_map`` value; an unsupported, unreadable or
+            malformed file (per-format rules: the ``_READERS`` readers); a
+            segment name that maps to no channel; a non-empty segment that is
+            empty once resampled onto the reference. Messages name the file and
+            segment.
     """
     annotation_dir = Path(annotation_dir)
     if not annotation_dir.is_dir():
@@ -162,6 +168,18 @@ def _resample_to_reference(
 
 _SLICER_SUFFIX = ".seg.nrrd"
 _SLICER_NAME_KEY = re.compile(r"Segment(\d+)_Name")
+_LABELMAP_SUFFIXES = (".nii.gz", ".nii", ".nrrd")
+
+
+def _read_image(path: Path, what: str) -> sitk.Image:
+    try:
+        return sitk.ReadImage(str(path))
+    except RuntimeError as exc:
+        raise ValueError(f"{path}: unreadable {what}: {exc}") from exc
+
+
+def _has_slicer_segment_fields(image: sitk.Image) -> bool:
+    return any(_SLICER_NAME_KEY.fullmatch(k) for k in image.GetMetaDataKeys())
 
 
 def _is_slicer_segmentation(path: Path) -> bool:
@@ -176,10 +194,7 @@ def _read_slicer_segmentation(path: Path) -> list[Segment]:
     by the ``SegmentN_Name`` / ``_LabelValue`` / ``_Layer`` header fields.
     SimpleITK converts the file's RAS/LPS space to LPS on read.
     """
-    try:
-        image = sitk.ReadImage(str(path))
-    except RuntimeError as exc:
-        raise ValueError(f"{path}: unreadable Slicer segmentation: {exc}") from exc
+    image = _read_image(path, "Slicer segmentation")
     if image.GetDimension() != 3:
         raise ValueError(f"{path}: expected a 3D segmentation, got {image.GetDimension()}D")
     keys = set(image.GetMetaDataKeys())
@@ -206,9 +221,96 @@ def _read_slicer_segmentation(path: Path) -> list[Segment]:
                 f"{path}: segment {name!r} is on layer {fields['Layer']}, "
                 f"but the file has {n_layers} layer(s)"
             )
-        layer =sitk.VectorIndexSelectionCast(image, fields["Layer"]) if is_vector else image
+        layer = sitk.VectorIndexSelectionCast(image, fields["Layer"]) if is_vector else image
         segments.append((name, sitk.Cast(layer == fields["LabelValue"], sitk.sitkUInt8)))
     return segments
+
+
+def _labelmap_suffix(path: Path) -> Optional[str]:
+    lower = path.name.lower()
+    return next((s for s in _LABELMAP_SUFFIXES if lower.endswith(s)), None)
+
+
+def _read_plain_labelmap(path: Path) -> list[Segment]:
+    """A labelmap without segment names: one structure, named by the file stem.
+
+    Any single non-zero label value is the structure; an all-zero file is an
+    empty structure.
+    """
+    image = _read_image(path, "labelmap")
+    if image.GetDimension() != 3 or image.GetNumberOfComponentsPerPixel() != 1:
+        raise ValueError(
+            f"{path}: expected a 3D single-component labelmap, got "
+            f"{image.GetDimension()}D with {image.GetNumberOfComponentsPerPixel()} components"
+        )
+    if _has_slicer_segment_fields(image):
+        raise ValueError(
+            f"{path}: carries 3D Slicer segment fields; rename it to end in "
+            f"{_SLICER_SUFFIX} so its segment names are used"
+        )
+    labels = np.unique(sitk.GetArrayViewFromImage(image))
+    labels = labels[labels != 0]
+    if labels.size > 1:
+        raise ValueError(
+            f"{path}: plain labelmap holds labels {labels.tolist()}, but it carries "
+            "no segment names, so it may hold only one structure. Save one file per "
+            "structure (e.g. prostate.nii.gz, lesion1.nii.gz), or save it as a 3D "
+            f"Slicer segmentation ({_SLICER_SUFFIX})."
+        )
+    name = path.name[: -len(_labelmap_suffix(path))]
+    return [(name, sitk.Cast(image != 0, sitk.sitkUInt8))]
+
+
+def _read_dicom_seg(path: Path) -> list[Segment]:
+    """Split a BINARY DICOM SEG into its segments, named by ``SegmentLabel``.
+
+    Any other DICOM object (an image, SR, RTSTRUCT, ...) is rejected here rather
+    than reported as an unsupported file, so the message can say what it is.
+    """
+    try:
+        header = pydicom.dcmread(path, stop_before_pixels=True)
+    except (InvalidDicomError, OSError, ValueError) as exc:
+        raise ValueError(f"{path}: unreadable DICOM file: {exc}") from exc
+    sop_class = header.get("SOPClassUID")
+    if sop_class != SegmentationStorage:
+        kind = sop_class.name if sop_class else "an object without SOPClassUID"
+        raise ValueError(
+            f"{path}: DICOM object is {kind} (Modality={header.get('Modality', '?')!r}), "
+            "not a Segmentation; only DICOM SEG annotations are supported"
+        )
+    seg = hd.seg.segread(path)
+    if seg.segmentation_type != hd.seg.SegmentationTypeValues.BINARY:
+        raise ValueError(
+            f"{path}: {seg.segmentation_type.value} DICOM SEG is not supported; "
+            "export the segmentation as a BINARY DICOM SEG"
+        )
+    segments = []
+    for number in seg.segment_numbers:
+        name = str(seg.get_segment_description(number).SegmentLabel).strip()
+        try:
+            volume = seg.get_volume(
+                segment_numbers=[number], combine_segments=True, relabel=True,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f"{path}: segment {name!r} cannot be read as a 3D volume: {exc}"
+            ) from exc
+        segments.append((name, _volume_to_sitk(volume.array, volume.affine)))
+    return segments
+
+
+def _volume_to_sitk(array: np.ndarray, affine: np.ndarray) -> sitk.Image:
+    """Wrap a (slice, row, column) array whose ``affine`` maps indices to LPS mm."""
+    affine = np.asarray(affine, dtype=float)
+    # sitk axes are (x=column, y=row, z=slice): the reverse of the array axes.
+    axes = [affine[:3, 2], affine[:3, 1], affine[:3, 0]]
+    spacing = [float(np.linalg.norm(a)) for a in axes]
+    direction = np.stack([a / s for a, s in zip(axes, spacing)], axis=1)
+    image = sitk.GetImageFromArray((np.asarray(array) > 0).astype(np.uint8))
+    image.SetSpacing(spacing)
+    image.SetOrigin(affine[:3, 3].tolist())
+    image.SetDirection(direction.flatten().tolist())
+    return image
 
 
 # First reader whose ``accepts`` matches wins, so a specific format must come
@@ -218,6 +320,18 @@ _READERS: tuple[_Reader, ...] = (
         f"3D Slicer segmentation ({_SLICER_SUFFIX}, names from SegmentN_Name)",
         _is_slicer_segmentation,
         _read_slicer_segmentation,
+    ),
+    _Reader(
+        f"plain labelmap ({', '.join(_LABELMAP_SUFFIXES)}; one structure per file, "
+        "named by the file stem)",
+        lambda path: _labelmap_suffix(path) is not None,
+        _read_plain_labelmap,
+    ),
+    _Reader(
+        "BINARY DICOM SEG (any filename, recognised by SOP class; "
+        "names from SegmentLabel)",
+        is_dicom,  # Part 10 magic only; the SOP class is checked on read
+        _read_dicom_seg,
     ),
 )
 
