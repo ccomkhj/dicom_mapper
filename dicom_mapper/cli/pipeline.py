@@ -1,6 +1,7 @@
 import logging
 import tempfile
 from pathlib import Path
+from typing import Mapping, Optional
 
 import click
 import numpy as np
@@ -12,6 +13,7 @@ from tqdm import tqdm
 
 from dicom_mapper.core.geometry import SeriesInfo, compute_slice_mapping
 from dicom_mapper.core.highdicom_creation import create_sc_image, create_segmentation
+from dicom_mapper.io.annotations import MASK_CHANNELS, load_case_masks, parse_segment_map
 from dicom_mapper.io.dicom import (
     extract_slice_locations_from_dicom,
     load_dicom_series,
@@ -146,8 +148,33 @@ def process(input_dir, output_dir, class_num, case_id):
     help="Also copy the source T2 DICOM series into <case>/t2_source/ so it "
     "survives for later DICOM-SEG/SR export (default: off).",
 )
-def process_vendor(input_dir, output_dir, group_name, retain_source_t2):
+@click.option(
+    "--annotations-dir",
+    type=click.Path(exists=True, file_okay=False),
+    default=None,
+    help="Ground truth: one sub-directory per ZIP, named after the ZIP stem, "
+    "holding annotation files (accepted formats: dicom_mapper.io.annotations). "
+    "Rasterized onto the T2 grid as mask_prostate/mask_target1 instead of zero "
+    "masks. Every ZIP needs its sub-directory; an empty one means 'annotated, "
+    "nothing found'.",
+)
+@click.option(
+    "--segment-map",
+    default=None,
+    help="Override how segment names map to masks (requires --annotations-dir), "
+    "e.g. 'Segment_1=prostate,Segment_2=target,Urethra=ignore'.",
+)
+def process_vendor(
+    input_dir, output_dir, group_name, retain_source_t2, annotations_dir, segment_map,
+):
     """Process vendor-bundled MRI ZIPs into inference-ready aligned format."""
+    if segment_map is not None and annotations_dir is None:
+        raise click.UsageError("--segment-map requires --annotations-dir")
+    try:
+        parsed_segment_map = parse_segment_map(segment_map) if segment_map is not None else None
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--segment-map") from exc
+
     input_path = Path(input_dir)
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -159,6 +186,19 @@ def process_vendor(input_dir, output_dir, group_name, retain_source_t2):
 
     logger.info(f"Found {len(zip_files)} ZIP files in {input_path}")
 
+    # Checked before any case is processed: with annotations requested, an
+    # unannotated ZIP would be indistinguishable from an annotated negative.
+    annotation_dirs = {
+        z: None if annotations_dir is None else Path(annotations_dir) / z.stem
+        for z in zip_files
+    }
+    missing = [z.name for z, d in annotation_dirs.items() if d is not None and not d.is_dir()]
+    if missing:
+        raise click.UsageError(
+            f"--annotations-dir {annotations_dir} needs a sub-directory named after "
+            f"each ZIP stem; missing for: {', '.join(missing)}"
+        )
+
     resampler = VolumeResampler()
     exporter = PNGExporter()
     success_count = 0
@@ -168,6 +208,8 @@ def process_vendor(input_dir, output_dir, group_name, retain_source_t2):
         if _process_single_vendor_zip(
             zip_path, case_name, output_path, group_name, resampler, exporter,
             retain_source_t2=retain_source_t2,
+            annotation_dir=annotation_dirs[zip_path],
+            segment_map=parsed_segment_map,
         ):
             success_count += 1
 
@@ -197,8 +239,19 @@ def _process_single_vendor_zip(
     resampler: VolumeResampler,
     exporter: PNGExporter,
     retain_source_t2: bool = False,
+    annotation_dir: Optional[Path] = None,
+    segment_map: Optional[Mapping[str, str]] = None,
 ) -> bool:
-    """Process a single vendor ZIP into the aligned output structure."""
+    """Process a single vendor ZIP into the aligned output structure.
+
+    With ``annotation_dir``, the case's masks come from its annotation files
+    via :func:`dicom_mapper.io.annotations.load_case_masks` (which also defines
+    ``segment_map``); they are loaded before anything is written, so a broken
+    annotation raises and leaves no output for the case. Without it the masks
+    are all zero.
+
+    Returns ``False`` (after logging) when the ZIP has no DICOMDIR or no T2.
+    """
     logger.info(f"\n{'='*60}")
     logger.info(f"Processing: {zip_path.name} -> {case_name}")
     logger.info(f"{'='*60}")
@@ -231,6 +284,16 @@ def _process_single_vendor_zip(
         num_slices = t2_size[2]
         height, width = t2_size[1], t2_size[0]
         logger.info(f"  T2 volume: {t2_size}, spacing={t2_volume.GetSpacing()}")
+
+        # Ground truth first: a broken annotation must fail before any output.
+        if annotation_dir is None:
+            masks = {
+                channel: np.zeros((num_slices, height, width), dtype=np.uint8)
+                for channel in MASK_CHANNELS
+            }
+        else:
+            logger.info(f"Loading annotations from {annotation_dir}...")
+            masks = load_case_masks(annotation_dir, t2_volume, segment_map)
 
         # Export T2
         logger.info("Exporting T2 PNGs...")
@@ -273,10 +336,10 @@ def _process_single_vendor_zip(
         else:
             logger.info("No Calc/Trace series found, skipping")
 
-        # Create zero masks
-        logger.info("Creating zero masks...")
-        exporter.create_zero_masks(num_slices, height, width, case_dir / "mask_prostate")
-        exporter.create_zero_masks(num_slices, height, width, case_dir / "mask_target1")
+        for channel, mask in masks.items():
+            positive = int(mask.any(axis=(1, 2)).sum())
+            logger.info(f"Exporting {channel}: {positive}/{num_slices} positive slices")
+            exporter.export_mask_volume_to_png(mask, case_dir / channel)
 
     logger.info(f"Done: {case_name} ({num_slices} slices, {width}x{height})")
     return True

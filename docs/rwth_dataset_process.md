@@ -33,6 +33,28 @@ uv run dicom-mapper process-vendor \
 | `--input-dir` | (required) | Directory containing vendor ZIP files |
 | `--output-dir` | (required) | Output directory for aligned data |
 | `--group-name` | `sample` | Group directory name under output-dir |
+| `--annotations-dir` | none | Ground truth; see [Ground-truth annotations](#ground-truth-annotations) |
+| `--segment-map` | none | Segment name overrides, e.g. `Segment_1=prostate,Urethra=ignore` (needs `--annotations-dir`) |
+
+### Ground-truth annotations
+
+```bash
+uv run dicom-mapper process-vendor \
+  --input-dir test_sample \
+  --output-dir data/aligned_v2_sample \
+  --annotations-dir annotations \
+  --segment-map "Segment_1=prostate"
+```
+
+`annotations/` holds one sub-directory per ZIP, named after the ZIP stem
+(`annotations/SIEMENS MAGNETOM PRISMA 3T GL8/`). Every ZIP must have one; this is
+checked before any case is processed. An empty sub-directory means "annotated,
+nothing found" and gives zero masks. Files are found recursively; dotfiles are
+ignored. Accepted formats, the segment-name rule and the contract errors are
+defined in `dicom_mapper/io/annotations.py` (`load_case_masks`). Segments are
+placed on the T2 grid by physical position, so an annotation drawn on another
+series or a cropped extent still lands correctly. A broken annotation stops the
+run before that case writes any output.
 
 ## What It Does
 
@@ -45,7 +67,7 @@ uv run dicom-mapper process-vendor \
 4. Loads T2 as reference volume (SimpleITK)
 5. Resamples ADC/Calc to T2 spatial grid
 6. Exports aligned PNGs (uint8, normalized 0-255)
-7. Creates all-zero mask PNGs (no segmentation labels)
+7. Writes mask PNGs (255 = positive): rasterized annotations with `--annotations-dir`, otherwise all-zero
 8. Generates `metadata.json` for the inference pipeline
 
 ## Output Structure
@@ -62,9 +84,9 @@ data/aligned_v2_sample/
     │   ├── adc/
     │   │   └── ...
     │   ├── mask_prostate/
-    │   │   └── ...           (all-zero)
+    │   │   └── ...           (all-zero without --annotations-dir)
     │   └── mask_target1/
-    │       └── ...           (all-zero)
+    │       └── ...           (all-zero without --annotations-dir)
     ├── case_philips_achieva_3t/
     ├── case_philips_elition_x_3t/
     └── case_siemens_prisma_3t/

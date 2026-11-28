@@ -91,19 +91,23 @@ class PNGExporter:
 
         return num_slices
 
-    def create_zero_masks(
-        self, num_slices: int, height: int, width: int, output_dir: Path
-    ):
+    def export_mask_volume_to_png(self, mask: np.ndarray, output_dir: Path) -> int:
         """
-        Create all-zero mask PNGs for a given volume shape.
+        Export a binary mask volume as a PNG sequence aligned with the image slices.
 
         Args:
-            num_slices: Number of slices to create.
-            height: Image height in pixels.
-            width: Image width in pixels.
+            mask: (Z, Y, X) array of 0/1; slice ``i`` is written as ``{i:04d}.png``
+                with foreground = 255, background = 0.
             output_dir: Directory where PNGs will be saved.
+
+        Returns:
+            Number of slices exported.
         """
+        if mask.ndim != 3:
+            raise ValueError(f"Expected a (Z, Y, X) mask volume, got shape {mask.shape}")
+        if not np.isin(mask, (0, 1)).all():
+            raise ValueError(f"Expected a 0/1 mask, got values {np.unique(mask)[:10]}")
         output_dir.mkdir(parents=True, exist_ok=True)
-        zero_img = Image.fromarray(np.zeros((height, width), dtype=np.uint8))
-        for i in range(num_slices):
-            zero_img.save(output_dir / f"{i:04d}.png")
+        for i, frame in enumerate(mask.astype(np.uint8) * 255):
+            Image.fromarray(frame).save(output_dir / f"{i:04d}.png")
+        return mask.shape[0]
