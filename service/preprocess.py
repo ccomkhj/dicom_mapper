@@ -216,14 +216,26 @@ class PreprocessingPipeline:
             logger.warning("⚠ Overlay data not found, skipping")
             return True
 
-        # Check if already done
-        output_dir = self.data_dir / "processed_seg"
+        # Check if already done — look at the v3 output, since the v3 script writes there.
+        # The legacy data/processed_seg lineage is intentionally left in place for comparison.
+        output_dir = self.data_dir / "processed_seg_v3"
         if output_dir.exists() and list(output_dir.glob("class*/case_*")):
-            logger.info("✓ Overlay segmentations already processed")
+            logger.info("✓ Overlay segmentations already processed (v3)")
             return True
 
-        cmd = ["python", str(self.preprocessing_dir / "process_overlay_to_masks.py")]
-        return self.run_command(cmd, "Overlay to mask conversion")
+        # process_overlay_aligned.py replaces the previous mesh-local converter
+        # (process_overlay_to_masks.py). The old script silently misaligned masks
+        # with T2 by whatever offset the mesh's bounding box happened to have in
+        # patient space; the new one rasterizes directly into the T2 voxel grid.
+        # See docs/mask-conversion-audit.md (in cancer_detector) for the audit.
+        # Writes to data/processed_seg_v3 so the legacy data/processed_seg lineage
+        # is preserved for comparison; pair with `mapping.py --seg-dir
+        # data/processed_seg_v3 --output data/aligned_v3` to produce aligned_v3.
+        cmd = [
+            "python", str(self.preprocessing_dir / "process_overlay_aligned.py"),
+            "--output-dir", "data/processed_seg_v3",
+        ]
+        return self.run_command(cmd, "Overlay to mask conversion (DICOM-aligned)")
 
     def step_6_validate_2d5_setup(self) -> bool:
         """Step 6: Validate 2.5D pipeline setup."""

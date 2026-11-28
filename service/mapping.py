@@ -98,6 +98,10 @@ class SeriesInfo:
     slice_locations: List[float] = field(default_factory=list)
     processed_dir: Optional[Path] = None
     dicom_dir: Optional[Path] = None
+    # Row/column/slice direction cosines flattened into a 9-tuple matching
+    # SimpleITK's SetDirection convention. Default is identity (axial), which
+    # is what the pre-fix behaviour silently assumed for every series.
+    direction: Tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
 
 @dataclass
@@ -139,60 +143,15 @@ class CaseMapping:
 # Spatial Metadata Extraction
 # =============================================================================
 
-def extract_slice_locations_from_dicom(dicom_dir: Path) -> Tuple[List[float], Dict]:
-    """
-    Extract per-slice z-positions and rescaling metadata from DICOM files.
-    
-    Args:
-        dicom_dir: Directory containing DICOM series
-    
-    Returns:
-        Tuple of (sorted z-positions list, metadata dict)
-    """
-    slice_locations = []
-    meta = {}
-    
-    dcm_files = list(dicom_dir.rglob("*.dcm"))
-    if not dcm_files:
-        return [], {}
-    
-    for dcm_file in dcm_files:
-        try:
-            ds = pydicom.dcmread(str(dcm_file), stop_before_pixels=True)
-            
-            # Get z-position (prefer ImagePositionPatient, fallback to SliceLocation)
-            if hasattr(ds, 'ImagePositionPatient'):
-                z = float(ds.ImagePositionPatient[2])
-            elif hasattr(ds, 'SliceLocation'):
-                z = float(ds.SliceLocation)
-            else:
-                continue
-            
-            slice_locations.append(z)
-            
-            # Extract metadata from first file
-            if not meta:
-                meta = {
-                    "StudyInstanceUID": getattr(ds, "StudyInstanceUID", ""),
-                    "SeriesInstanceUID": getattr(ds, "SeriesInstanceUID", ""),
-                    "PatientID": getattr(ds, "PatientID", ""),
-                    "PixelSpacing": list(ds.PixelSpacing) if hasattr(ds, "PixelSpacing") else [1.0, 1.0],
-                    "SliceThickness": float(getattr(ds, "SliceThickness", 1.0)),
-                    "Rows": int(getattr(ds, "Rows", 256)),
-                    "Columns": int(getattr(ds, "Columns", 256)),
-                    "RescaleSlope": float(getattr(ds, "RescaleSlope", 1.0)),
-                    "RescaleIntercept": float(getattr(ds, "RescaleIntercept", 0.0)),
-                }
-                if hasattr(ds, 'ImagePositionPatient'):
-                    meta["Origin"] = [float(x) for x in ds.ImagePositionPatient]
-                
-        except Exception as e:
-            continue
-    
-    # Sort and deduplicate
-    slice_locations = sorted(set(slice_locations))
-    
-    return slice_locations, meta
+# extract_slice_locations_from_dicom and direction_from_image_orientation
+# live in dicom_mapper.io.dicom — re-exported here so existing imports keep
+# working. Both helpers are shared between this module and the mesh-rasterizer
+# in process_overlay_aligned.py; keeping the canonical version in dicom_mapper
+# avoids the silent behavioural drift that bit us pre-2026.
+from dicom_mapper.io.dicom import (  # noqa: E402
+    extract_slice_locations_from_dicom,
+    direction_from_image_orientation,
+)
 
 
 def load_series_info_from_meta(meta_path: Path, class_num: int) -> Optional[SeriesInfo]:
@@ -335,7 +294,7 @@ class MultiModalMapper:
                                             ds = pydicom.dcmread(str(dcm_files[0]), stop_before_pixels=True)
                                             if getattr(ds, "SeriesInstanceUID", "") == series_uid:
                                                 return series_dir
-                                        except:
+                                        except Exception:
                                             pass
         return None
     
@@ -421,6 +380,8 @@ class MultiModalMapper:
                         mapping.t2.spacing = (float(ps[0]), float(ps[1]), float(st))
                     if "Origin" in meta:
                         mapping.t2.origin = tuple(meta["Origin"])
+                    if "ImageOrientationPatient" in meta:
+                        mapping.t2.direction = direction_from_image_orientation(meta["ImageOrientationPatient"])
                     mapping.t2.rescale_slope = meta.get("RescaleSlope", 1.0)
                     mapping.t2.rescale_intercept = meta.get("RescaleIntercept", 0.0)
         
@@ -448,6 +409,8 @@ class MultiModalMapper:
                             mapping.adc.spacing = (float(ps[0]), float(ps[1]), float(st))
                         if "Origin" in meta:
                             mapping.adc.origin = tuple(meta["Origin"])
+                        if "ImageOrientationPatient" in meta:
+                            mapping.adc.direction = direction_from_image_orientation(meta["ImageOrientationPatient"])
                         mapping.adc.rescale_slope = meta.get("RescaleSlope", 1.0)
                         mapping.adc.rescale_intercept = meta.get("RescaleIntercept", 0.0)
                     break
@@ -474,6 +437,8 @@ class MultiModalMapper:
                             mapping.calc.spacing = (float(ps[0]), float(ps[1]), float(st))
                         if "Origin" in meta:
                             mapping.calc.origin = tuple(meta["Origin"])
+                        if "ImageOrientationPatient" in meta:
+                            mapping.calc.direction = direction_from_image_orientation(meta["ImageOrientationPatient"])
                         mapping.calc.rescale_slope = meta.get("RescaleSlope", 1.0)
                         mapping.calc.rescale_intercept = meta.get("RescaleIntercept", 0.0)
                     break
@@ -547,28 +512,33 @@ class VolumeResampler:
     def __init__(self, config: MappingConfig):
         self.config = config
     
-    def load_png_series_as_sitk(self, images_dir: Path, 
-                                 spacing: Tuple[float, float, float],
-                                 origin: Tuple[float, float, float] = (0, 0, 0)) -> sitk.Image:
-        """Load PNG series as SimpleITK volume."""
+    def load_png_series_as_sitk(
+        self,
+        images_dir: Path,
+        spacing: Tuple[float, float, float],
+        origin: Tuple[float, float, float] = (0, 0, 0),
+        direction: Tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    ) -> sitk.Image:
+        """Load PNG series as SimpleITK volume.
+
+        ``direction`` is the row/column/slice direction cosines flattened to a
+        9-tuple (SITK's SetDirection convention). Pass the value derived from
+        DICOM's ImageOrientationPatient + the slice-direction cross product so
+        oblique acquisitions resample correctly. The default of identity is
+        equivalent to the pre-2026 behaviour and is correct only for axial
+        acquisitions whose ImageOrientationPatient is already (1,0,0, 0,1,0).
+        """
         png_files = sorted(images_dir.glob("*.png"))
         if not png_files:
             raise ValueError(f"No PNG files found in {images_dir}")
-        
-        # Load all slices
-        slices = []
-        for png_file in png_files:
-            img = np.array(Image.open(png_file))
-            slices.append(img)
-        
-        # Stack into 3D volume (Z, Y, X)
+
+        slices = [np.array(Image.open(p)) for p in png_files]
         volume = np.stack(slices, axis=0)
-        
-        # Convert to SimpleITK
+
         sitk_img = sitk.GetImageFromArray(volume)
         sitk_img.SetSpacing(spacing)
         sitk_img.SetOrigin(origin)
-        
+        sitk_img.SetDirection(direction)
         return sitk_img
     
     def resample_to_reference(self, moving: sitk.Image, 
@@ -623,23 +593,25 @@ class VolumeResampler:
             # Load T2 as reference
             t2_images_dir = mapping.t2.processed_dir / "images"
             t2_volume = self.load_png_series_as_sitk(
-                t2_images_dir, 
+                t2_images_dir,
                 mapping.t2.spacing,
-                mapping.t2.origin
+                mapping.t2.origin,
+                mapping.t2.direction,
             )
-            
+
             # Save T2 (already in correct format)
             self.save_sitk_as_pngs(t2_volume, output_dir / "t2")
-            
+
             # Resample and save ADC
             if mapping.adc and mapping.adc.processed_dir:
                 adc_images_dir = mapping.adc.processed_dir / "images"
                 adc_volume = self.load_png_series_as_sitk(
                     adc_images_dir,
                     mapping.adc.spacing,
-                    mapping.adc.origin
+                    mapping.adc.origin,
+                    mapping.adc.direction,
                 )
-                
+
                 # Resample to T2 grid
                 adc_resampled = self.resample_to_reference(adc_volume, t2_volume)
                 self.save_sitk_as_pngs(adc_resampled, output_dir / "adc")
@@ -648,16 +620,17 @@ class VolumeResampler:
                 empty_volume = sitk.Image(t2_volume.GetSize(), sitk.sitkUInt8)
                 empty_volume.CopyInformation(t2_volume)
                 self.save_sitk_as_pngs(empty_volume, output_dir / "adc")
-            
+
             # Resample and save Calc
             if mapping.calc and mapping.calc.processed_dir:
                 calc_images_dir = mapping.calc.processed_dir / "images"
                 calc_volume = self.load_png_series_as_sitk(
                     calc_images_dir,
                     mapping.calc.spacing,
-                    mapping.calc.origin
+                    mapping.calc.origin,
+                    mapping.calc.direction,
                 )
-                
+
                 calc_resampled = self.resample_to_reference(calc_volume, t2_volume)
                 self.save_sitk_as_pngs(calc_resampled, output_dir / "calc")
             else:
@@ -914,10 +887,21 @@ def main():
         default="data/aligned",
         help="Output directory (default: data/aligned)"
     )
-    
+    parser.add_argument(
+        "--seg-dir",
+        type=str,
+        default="data/processed_seg",
+        help="Source directory for processed segmentation masks (default: data/processed_seg). "
+             "Pair with --output to keep parallel lineages, e.g. "
+             "--seg-dir data/processed_seg_v3 --output data/aligned_v3"
+    )
+
     args = parser.parse_args()
-    
-    config = MappingConfig(output_dir=Path(args.output))
+
+    config = MappingConfig(
+        output_dir=Path(args.output),
+        seg_processed_dir=Path(args.seg_dir),
+    )
     pipeline = MappingPipeline(config)
     
     if args.validate:
