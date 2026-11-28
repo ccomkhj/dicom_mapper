@@ -2,11 +2,11 @@
 
 import logging
 import os
-import tempfile
 import zipfile
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pydicom
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,43 @@ def find_dicomdir(extract_dir: Path) -> Optional[Path]:
             if f.upper() == "DICOMDIR":
                 return Path(root) / f
     return None
+
+
+# Patient axis (x, y, z) the slice normal is closest to -> acquisition plane.
+_PLANES = ("sagittal", "coronal", "axial")
+
+
+def series_plane(image_orientation_patient) -> Optional[str]:
+    """Acquisition plane of a slice from its ``ImageOrientationPatient``.
+
+    The plane is the patient axis the slice normal (row x column cosine) is
+    closest to, so an oblique-axial prostate scan still counts as axial.
+
+    Args:
+        image_orientation_patient: the six direction cosines (row, then
+            column), or ``None`` / empty when the tag is absent.
+
+    Returns:
+        ``"axial"``, ``"sagittal"`` or ``"coronal"``; ``None`` when absent.
+
+    Raises:
+        ValueError: the tag is present but is not six numbers.
+    """
+    if image_orientation_patient is None or len(image_orientation_patient) == 0:
+        return None
+    iop = np.asarray(image_orientation_patient, dtype=float)
+    if iop.shape != (6,):
+        raise ValueError(
+            f"ImageOrientationPatient must have 6 values, got {image_orientation_patient!r}"
+        )
+    normal = np.cross(iop[:3], iop[3:])
+    return _PLANES[int(np.abs(normal).argmax())]
+
+
+def _diffusion_b_value(dcm: pydicom.Dataset) -> Optional[float]:
+    """Standard DiffusionBValue (0018,9087), or ``None`` when absent."""
+    value = getattr(dcm, "DiffusionBValue", None)
+    return None if value is None else float(value)
 
 
 def get_series_info(dicomdir_path: Path) -> list[dict]:
@@ -98,13 +135,16 @@ def get_series_info(dicomdir_path: Path) -> list[dict]:
             "echo_time": float(getattr(dcm, "EchoTime", 0)),
             "repetition_time": float(getattr(dcm, "RepetitionTime", 0)),
             "dicom_dir": str(dcm_path.parent),
+            "plane": series_plane(getattr(dcm, "ImageOrientationPatient", None)),
+            "b_value": _diffusion_b_value(dcm),
         }
         result.append(info)
 
         logger.debug(
             f"  Series#{info['series_number']}: {info['rows']}x{info['columns']} "
             f"TR={info['repetition_time']:.0f} TE={info['echo_time']:.0f} "
-            f"Type={info['image_type']} Imgs={info['num_images']}"
+            f"Type={info['image_type']} Imgs={info['num_images']} "
+            f"Plane={info['plane']} b={info['b_value']}"
         )
 
     return result
@@ -117,14 +157,21 @@ def classify_series(series_list: list[dict]) -> dict[str, Optional[dict]]:
     Classification rules:
     - ADC: ImageType contains "ADC"
     - Calc/Trace: ImageType contains "TRACEW" or "CALC"
-    - T2: ScanningSequence contains "SE", EchoTime > 80, RepetitionTime > 2500.
-      When multiple candidates exist, selects closest to 512x512.
+    - T2: ScanningSequence contains "SE", EchoTime > 80, RepetitionTime > 2500,
+      axial (see ``series_plane``) and not diffusion-weighted (no b-value > 0).
+      The model is trained on axial T2 only, so a study without an axial T2
+      yields ``t2 = None``; a series without orientation is never a candidate.
+      When multiple candidates remain, selects closest to 512x512.
+
+    Each record must carry the ``get_series_info`` keys, including ``plane``
+    and ``b_value``.
 
     Returns dict with keys 't2', 'adc', 'calc' mapping to series info or None.
     """
     adc = None
     calc = None
     t2_candidates = []
+    skipped_planes = []  # planes of T2-weighted series rejected for not being axial
 
     for s in series_list:
         img_type = s["image_type"]
@@ -146,8 +193,16 @@ def classify_series(series_list: list[dict]) -> dict[str, Optional[dict]]:
             continue
 
         scan_seq = s["scanning_sequence"].upper()
-        if "SE" in scan_seq and s["echo_time"] > 80 and s["repetition_time"] > 2500:
+        is_t2_weighted = (
+            "SE" in scan_seq and s["echo_time"] > 80 and s["repetition_time"] > 2500
+        )
+        is_diffusion = s["b_value"] is not None and s["b_value"] > 0
+        if not is_t2_weighted or is_diffusion:
+            continue
+        if s["plane"] == "axial":
             t2_candidates.append(s)
+        else:
+            skipped_planes.append(f"Series#{s['series_number']}={s['plane']}")
 
     if t2_candidates:
         t2 = min(
@@ -161,7 +216,10 @@ def classify_series(series_list: list[dict]) -> dict[str, Optional[dict]]:
         )
     else:
         t2 = None
-        logger.warning("  No T2 series found!")
+        logger.warning(
+            "  No axial T2 series found! Non-axial T2-weighted series skipped: "
+            f"{', '.join(skipped_planes) or 'none'}"
+        )
 
     if adc is None:
         logger.warning("  No ADC series found!")
