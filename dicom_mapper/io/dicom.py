@@ -1,7 +1,8 @@
+import numpy as np
 import pydicom
 import shutil
 from pathlib import Path
-from typing import List, Tuple, Dict, Optional
+from typing import List, Sequence, Tuple, Dict, Optional
 import logging
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,6 @@ def direction_from_image_orientation(iop: List[float]) -> Tuple[float, ...]:
     columns are the row / column / slice direction cosines. The slice
     direction is the cross product of row × column.
     """
-    import numpy as np
 
     iop_floats = [float(x) for x in iop]
     if len(iop_floats) != 6:
@@ -87,6 +87,82 @@ def direction_from_image_orientation(iop: List[float]) -> Tuple[float, ...]:
     slc = np.cross(row, col)
     matrix = np.column_stack([row, col, slc])
     return tuple(float(x) for x in matrix.flatten())
+
+def diffusion_b_value(dcm: pydicom.Dataset) -> Optional[float]:
+    """The image's diffusion b-value, or ``None`` when it records none.
+
+    Read from the standard DiffusionBValue (0018,9087), else from Siemens'
+    private B_value, element 0C of the "SIEMENS MR HEADER" block in group 0019.
+    """
+    value = getattr(dcm, "DiffusionBValue", None)
+    if value is None:
+        try:
+            value = dcm.private_block(0x0019, "SIEMENS MR HEADER")[0x0C].value
+        except KeyError:
+            return None
+    return float(value)
+
+
+def select_volume_files(file_names: Sequence[str], highest_b: bool = False) -> List[str]:
+    """Reduce one series' files to a single volume: one image per slice position.
+
+    A vendor series is not always one volume. It can carry a non-image object
+    (Philips adds a Raw Data Storage instance) and a diffusion series can hold
+    several b-values per slice position.
+
+    Precondition: ``file_names`` are the files of one series, all images in it
+    sharing one ImageOrientationPatient.
+    Postcondition: each returned file has an ImagePositionPatient, no two share
+    one, and they are ordered along the slice normal (row x column direction),
+    which is the order SimpleITK needs to place the volume.
+
+    Args:
+        file_names: The series' files.
+        highest_b: When positions repeat, keep only the images with the highest
+            DiffusionBValue. Without it a repeated position is an error.
+
+    Raises:
+        ValueError: no image in the series; positions repeat and ``highest_b``
+            is off, an image lacks a b-value, or positions still repeat within
+            the highest b-value.
+    """
+    images = []
+    orientations = set()
+    for name in file_names:
+        ds = pydicom.dcmread(name, stop_before_pixels=True)
+        if "ImagePositionPatient" in ds:
+            position = tuple(round(float(v), 3) for v in ds.ImagePositionPatient)
+            images.append((name, position, diffusion_b_value(ds)))
+            orientations.add(tuple(round(float(v), 4) for v in ds.ImageOrientationPatient))
+    if not images:
+        raise ValueError("Series has no image with an ImagePositionPatient")
+    if len(orientations) != 1:
+        raise ValueError(f"Series mixes {len(orientations)} image orientations")
+
+    def repeats(items) -> bool:
+        return len({position for _, position, _ in items}) != len(items)
+
+    if repeats(images):
+        b_values = sorted({b for _, _, b in images}, key=lambda b: (b is None, b))
+        shape = (
+            f"{len(images)} images over "
+            f"{len({position for _, position, _ in images})} slice positions, "
+            f"b-values {b_values}"
+        )
+        if not highest_b:
+            raise ValueError(f"Series is not a single volume: {shape}")
+        if None in b_values:
+            raise ValueError(f"Cannot pick a b-value, some images have none: {shape}")
+        images = [item for item in images if item[2] == b_values[-1]]
+        if repeats(images):
+            raise ValueError(f"Series repeats positions within b={b_values[-1]}: {shape}")
+        logger.info(f"  Multi-b series ({shape}): using b={b_values[-1]:g}")
+
+    row, col = np.array(orientations.pop()).reshape(2, 3)
+    normal = np.cross(row, col)
+    images.sort(key=lambda item: float(np.dot(normal, item[1])))
+    return [name for name, _, _ in images]
+
 
 def load_dicom_series(dicom_dir: Path) -> List[pydicom.dataset.FileDataset]:
     """
@@ -121,7 +197,9 @@ def load_dicom_series(dicom_dir: Path) -> List[pydicom.dataset.FileDataset]:
     return datasets
 
 
-def retain_source_series(src_dir: Path, dest_dir: Path) -> List[pydicom.dataset.FileDataset]:
+def retain_source_series(
+    src_dir: Path, dest_dir: Path, series_uid: Optional[str] = None,
+) -> List[pydicom.dataset.FileDataset]:
     """Copy a source DICOM series so it survives beyond the extraction tempdir.
 
     The vendor pipeline extracts into a ``TemporaryDirectory`` that is deleted
@@ -133,6 +211,9 @@ def retain_source_series(src_dir: Path, dest_dir: Path) -> List[pydicom.dataset.
 
     Args:
         src_dir: Directory holding the source series' DICOM files.
+        series_uid: Copy only the images of this SeriesInstanceUID. Required
+            when ``src_dir`` holds more than one series, as vendor exports
+            that keep a whole study in one folder do.
         dest_dir: Destination directory (created if missing).
 
     Returns:
@@ -150,6 +231,13 @@ def retain_source_series(src_dir: Path, dest_dir: Path) -> List[pydicom.dataset.
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     for src_file in sorted(p for p in Path(src_dir).rglob("*") if p.is_file()):
+        if series_uid is not None:
+            header = pydicom.dcmread(src_file, stop_before_pixels=True)
+            if (
+                header.get("SeriesInstanceUID") != series_uid
+                or "ImagePositionPatient" not in header
+            ):
+                continue
         name = src_file.name
         if not name.lower().endswith(".dcm"):
             name = f"{name}.dcm"

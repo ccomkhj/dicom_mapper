@@ -9,6 +9,8 @@ from typing import Optional
 import numpy as np
 import pydicom
 
+from dicom_mapper.io.dicom import diffusion_b_value
+
 logger = logging.getLogger(__name__)
 
 # ZIP filename -> case name mapping
@@ -66,12 +68,6 @@ def series_plane(image_orientation_patient) -> Optional[str]:
         )
     normal = np.cross(iop[:3], iop[3:])
     return _PLANES[int(np.abs(normal).argmax())]
-
-
-def _diffusion_b_value(dcm: pydicom.Dataset) -> Optional[float]:
-    """Standard DiffusionBValue (0018,9087), or ``None`` when absent."""
-    value = getattr(dcm, "DiffusionBValue", None)
-    return None if value is None else float(value)
 
 
 def get_series_info(dicomdir_path: Path) -> list[dict]:
@@ -136,7 +132,7 @@ def get_series_info(dicomdir_path: Path) -> list[dict]:
             "repetition_time": float(getattr(dcm, "RepetitionTime", 0)),
             "dicom_dir": str(dcm_path.parent),
             "plane": series_plane(getattr(dcm, "ImageOrientationPatient", None)),
-            "b_value": _diffusion_b_value(dcm),
+            "b_value": diffusion_b_value(dcm),
         }
         result.append(info)
 

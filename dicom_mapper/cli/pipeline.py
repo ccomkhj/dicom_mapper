@@ -278,7 +278,8 @@ def _process_single_vendor_zip(
         # Load T2 reference volume
         logger.info("Loading T2 reference volume...")
         t2_volume = resampler.load_dicom_series_as_sitk(
-            Path(classified["t2"]["dicom_dir"])
+            Path(classified["t2"]["dicom_dir"]),
+            series_uid=classified["t2"]["uid"],
         )
         t2_size = t2_volume.GetSize()  # (X, Y, Z)
         num_slices = t2_size[2]
@@ -306,13 +307,15 @@ def _process_single_vendor_zip(
             logger.info("Retaining source T2 DICOM series...")
             retain_source_series(
                 Path(classified["t2"]["dicom_dir"]), case_dir / "t2_source",
+                series_uid=classified["t2"]["uid"],
             )
 
         # Process ADC
         if classified["adc"] is not None:
             logger.info("Loading and resampling ADC...")
             adc_volume = resampler.load_dicom_series_as_sitk(
-                Path(classified["adc"]["dicom_dir"])
+                Path(classified["adc"]["dicom_dir"]),
+                series_uid=classified["adc"]["uid"],
             )
             logger.info(
                 f"  ADC volume: {adc_volume.GetSize()}, spacing={adc_volume.GetSpacing()}"
@@ -326,7 +329,9 @@ def _process_single_vendor_zip(
         if classified["calc"] is not None:
             logger.info("Loading and resampling Calc...")
             calc_volume = resampler.load_dicom_series_as_sitk(
-                Path(classified["calc"]["dicom_dir"])
+                Path(classified["calc"]["dicom_dir"]),
+                series_uid=classified["calc"]["uid"],
+                highest_b=True,
             )
             logger.info(
                 f"  Calc volume: {calc_volume.GetSize()}, spacing={calc_volume.GetSpacing()}"

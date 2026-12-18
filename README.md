@@ -1,5 +1,7 @@
 # TCIA Handler & DICOM Mapper
 
+> **This repo is the data-processing package for `cancer_detector`.** It turns vendor DICOM exports and TCIA data into the aligned dataset that repo trains and runs on, and `cancer_detector` installs it as a sibling path dependency. The `dicom_mapper/` folder inside `tcia-handler` is an old fork that nothing imports; make changes here.
+
 Tools for TCIA manifest generation, data preprocessing, and **Standardized Multi-Modal MRI Mapping** (T2, ADC, Calc, Seg).
 
 This repo is part of [MRI_2.5D](https://github.com/ccomkhj/MRI_2.5D_Segmentation).

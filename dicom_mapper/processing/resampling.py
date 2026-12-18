@@ -5,48 +5,72 @@ from pathlib import Path
 from typing import Tuple, List, Optional
 import logging
 
+from dicom_mapper.io.dicom import select_volume_files
+
 logger = logging.getLogger(__name__)
 
 
 class VolumeResampler:
     """Handles resampling of volumes to a reference grid using SimpleITK."""
 
-    def load_dicom_series_as_sitk(self, dicom_dir: Path) -> sitk.Image:
+    def load_dicom_series_as_sitk(
+        self,
+        dicom_dir: Path,
+        series_uid: Optional[str] = None,
+        highest_b: bool = False,
+    ) -> sitk.Image:
         """
-        Load a DICOM series directly using SimpleITK's native reader.
-        
+        Load one DICOM series as a volume using SimpleITK's native reader.
+
         This is the recommended approach as it correctly handles all spatial
         metadata (origin, spacing, direction) without manual extraction.
-        
+
         Args:
-            dicom_dir: Directory containing DICOM files for a single series.
-            
+            dicom_dir: Directory containing the series' DICOM files.
+            series_uid: SeriesInstanceUID to load. May be omitted only when
+                ``dicom_dir`` holds exactly one series; vendor exports often
+                keep a whole study in one directory.
+            highest_b: For a multi-b diffusion series, load the highest b-value
+                (see :func:`dicom_mapper.io.dicom.select_volume_files`).
+
         Returns:
             SimpleITK Image with correct spatial metadata.
+
+        Raises:
+            ValueError: ``series_uid`` is not in ``dicom_dir``, it is omitted
+                and the directory does not hold exactly one series, or the
+                series is not a single volume.
         """
         dicom_dir_str = str(dicom_dir)
-        
-        # Get sorted file names for the series
         reader = sitk.ImageSeriesReader()
-        dicom_names = reader.GetGDCMSeriesFileNames(dicom_dir_str)
-        
-        if not dicom_names:
-            raise ValueError(f"No DICOM series found in {dicom_dir}")
-        
+        found = list(reader.GetGDCMSeriesIDs(dicom_dir_str))
+        if series_uid is None:
+            if len(found) != 1:
+                raise ValueError(
+                    f"Expected exactly one DICOM series in {dicom_dir}, found "
+                    f"{len(found)}; pass series_uid to choose one"
+                )
+            series_uid = found[0]
+        elif series_uid not in found:
+            raise ValueError(f"Series {series_uid} not found in {dicom_dir}")
+
+        dicom_names = select_volume_files(
+            reader.GetGDCMSeriesFileNames(dicom_dir_str, series_uid), highest_b,
+        )
         reader.SetFileNames(dicom_names)
-        
+
         # Load with metadata
         reader.MetaDataDictionaryArrayUpdateOn()
         reader.LoadPrivateTagsOn()
-        
+
         volume = reader.Execute()
-        
+
         logger.debug(
-            f"Loaded DICOM series from {dicom_dir}: "
+            f"Loaded DICOM series {series_uid} from {dicom_dir}: "
             f"Size={volume.GetSize()}, Spacing={volume.GetSpacing()}, "
             f"Origin={volume.GetOrigin()}"
         )
-        
+
         return volume
 
     def load_png_series_as_sitk(
